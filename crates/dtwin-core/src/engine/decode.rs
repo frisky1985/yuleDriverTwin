@@ -314,7 +314,8 @@ pub enum Instruction {
     Sat16 {
         rd: u8,
         rn: u8,
-        /// 原始位宽字段 0-63（bits[5:0]；SSAT16 → ±2^n，USAT16 → [0, 2^n)）
+        /// 已展开的饱和位宽：SSAT16 → 有符号位宽 1-16（含符号位）；
+        /// USAT16 → 无符号位宽 0-15
         sat_imm: u8,
         signed: bool,
     },
@@ -860,15 +861,18 @@ impl Decoder {
         if (top & 0xFFF0) == 0xF380 && (bits & 0x8000) != 0 {
             return self.decode_msr(bits);
         }
-        // SSAT16/USAT16（0xF320/0xF3A0 + Rn，低半字 bits[15:12]=0000；sat 位宽字段 =
-        // bits[5:0] 共 6 位——QEMU 实测 bits[7:6] 参与位宽，不要求为 0；bits[15:12]≠0 时
-        // 落入下方 SSAT/USAT 的 ASR 移位形式）
-        if matches!(top & 0xFFF0, 0xF320 | 0xF3A0) && (bits & 0xF000) == 0 {
+        // SSAT16/USAT16（0xF320/0xF3A0 + Rn）：要求低半字 bits[15:12]=0 且 bits[7:4]=0，
+        // sat 字段 = bits[3:0]（4 位）。SSAT16 编码 sat-1（capstone 实测：0xF322 0x0007
+        // = ssat16 r0, #8）；编码越界（如 bits[5:4]≠0）QEMU 判非法 → 落到下方 SSAT/USAT
+        // 解析（同样无法解码 → Unimplemented，与拒绝一致）
+        if matches!(top & 0xFFF0, 0xF320 | 0xF3A0) && (bits & 0xF0F0) == 0 {
+            let signed = (top & 0x80) == 0;
+            let enc = (bits & 0xF) as u8;
             return Instruction::Sat16 {
                 rd: ((bits >> 8) & 0xF) as u8,
                 rn: (top & 0xF) as u8,
-                sat_imm: (bits & 0x3F) as u8,
-                signed: (top & 0x80) == 0,
+                sat_imm: if signed { enc + 1 } else { enc },
+                signed,
             };
         }
         // SSAT (0xF30x LSL / 0xF32x ASR) / USAT (0xF38x/0xF3Ax，low bit15=0 排除 MSR)：

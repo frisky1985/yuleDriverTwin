@@ -576,10 +576,10 @@ def gen_sat(rng):
     rd = rng.randrange(15)
     rn = rng.randrange(15)
     if usat:
-        satimm = rng.randrange(32)
+        satimm = rng.randrange(32)      # usat：编码值即 sat_imm
         hw1 = 0xF380 | (sh << 5) | rn
     else:
-        satimm = rng.randrange(1, 32)
+        satimm = rng.randrange(32)      # ssat：编码 sat_imm-1
         hw1 = 0xF300 | (sh << 5) | rn
     imm5 = rng.randrange(1, 32) if sh else rng.randrange(32)
     hw2 = ((imm5 >> 2) << 12) | (rd << 8) | ((imm5 & 3) << 6) | satimm
@@ -587,10 +587,11 @@ def gen_sat(rng):
 
 
 def gen_sat16(rng):
-    """ssat16 / usat16 rd, #n, rn（位宽字段 bits[5:0]，0-63；hw2 bits[15:12]=0）"""
+    """ssat16 / usat16 rd, #n, rn（sat 字段 bits[3:0]，bits[7:4] 必须为 0，
+    否则 QEMU 判非法；SSAT16 编码 n-1）"""
     usat = rng.random() < 0.5
     hw1 = (0xF3A0 if usat else 0xF320) | rng.randrange(15)
-    hw2 = (rng.randrange(15) << 8) | rng.randrange(64)
+    hw2 = (rng.randrange(15) << 8) | rng.randrange(16)
     return h32(hw1, hw2), {}
 
 

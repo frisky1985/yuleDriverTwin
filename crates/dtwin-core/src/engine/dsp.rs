@@ -412,7 +412,7 @@ mod tests {
         // GIVEN: R1 = 0x7FFF_8001（hi=+32767，lo=-32767）
         let mut h = Harness::new();
         h.cpu.regs[1] = 0x7FFF_8001;
-        // WHEN: SSAT16 R0, #12, R1（0xF321 000C，sat 字段 12 → ±4096）
+        // WHEN: SSAT16 R0, #13, R1（0xF321 000C，SSAT16 编码位宽-1 → 13 位 = ±4096）
         assert_eq!(h.exec_word(0xF321_000C), ExecOutcome::Continue);
         // THEN: hi 钳到 4095（0x0FFF），lo 钳到 -4096（0xF000），Q 置位（QEMU 实测）
         assert_eq!(h.cpu.regs[0], 0x0FFF_F000);

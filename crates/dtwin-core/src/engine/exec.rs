@@ -1309,14 +1309,15 @@ impl Executor {
                 sat_imm,
                 signed,
             } => {
-                // 两个半字独立饱和（QEMU 实测：位宽字段 bits[5:0]，0-63；
-                // n≥16 时有符号恒等 / 无符号仅负数钳 0）
+                // 两个半字独立饱和（sat_imm 已展开：SSAT16 为含符号位的位宽 1-16，
+                // USAT16 为无符号位宽 0-15）
                 let v = cpu.regs[*rn as usize];
-                let n = *sat_imm as i64;
                 let (min, max) = if *signed {
-                    (-(1i64 << n.min(16)), (1i64 << n.min(16)) - 1)
+                    let n = (*sat_imm).clamp(1, 16) as i64;
+                    (-(1i64 << (n - 1)), (1i64 << (n - 1)) - 1)
                 } else {
-                    (0, (1i64 << n.min(16)) - 1)
+                    let n = (*sat_imm).min(16) as i64;
+                    (0, (1i64 << n) - 1)
                 };
                 let mut result = 0u32;
                 let mut sat = false;
