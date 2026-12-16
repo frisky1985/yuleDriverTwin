@@ -213,6 +213,16 @@ class UcRef:
             self.mu.reg_write(sreg, (d >> (32 * (i & 1))) & 0xFFFF_FFFF)
         self.writes.clear()
         self.faulted = None
+        # Unicorn 直接 reg_write(FPSCR) 后首次 emu_start 会丢失 RMode/FZ/DN。
+        # 用一条真实 VMSR 建立控制位，再恢复现场；dtwin 侧仍由 GDB G 报文设置。
+        if vals['fpscr'] & (0xF << 22):
+            scratch = 0x100
+            self.mu.mem_write(scratch, struct.pack('<HH', 0xEEE1, 0x0A10))
+            self.mu.reg_write(UC_ARM_REG_R0, vals['fpscr'])
+            self.mu.reg_write(UC_ARM_REG_PC, scratch)
+            self.mu.emu_start(scratch | 1, scratch + 4, count=1)
+            self.mu.reg_write(UC_ARM_REG_R0, vals['r0'])
+            self.mu.reg_write(UC_ARM_REG_PC, vals['pc'])
 
     def load_mem(self, addr: int, data: bytes):
         self.mu.mem_write(addr, data)
@@ -627,6 +637,68 @@ def gen_pkh(rng):
     return h32(hw1, hw2), {}
 
 
+# ---- FPU（FPv4-SP）----
+
+_FPU_ARITH = (
+    (0xEE30, 0x0A81),  # vadd.f32 s0,s1,s2
+    (0xEE30, 0x0AC1),  # vsub.f32 s0,s1,s2
+    (0xEE20, 0x0A81),  # vmul.f32 s0,s1,s2
+    (0xEE20, 0x0AC1),  # vnmul.f32 s0,s1,s2
+    (0xEE80, 0x0A81),  # vdiv.f32 s0,s1,s2
+)
+
+_FPU_FMA = (
+    (0xEE00, 0x0A81),  # vmla.f32 s0,s1,s2
+    (0xEE00, 0x0AC1),  # vmls.f32 s0,s1,s2
+    (0xEE10, 0x0A81),  # vnmls.f32 s0,s1,s2
+    (0xEE10, 0x0AC1),  # vnmla.f32 s0,s1,s2
+    (0xEEA0, 0x1A20),  # vfma.f32 s2,s0,s1
+    (0xEEA0, 0x1A60),  # vfms.f32 s2,s0,s1
+    (0xEE90, 0x1A20),  # vfnms.f32 s2,s0,s1
+    (0xEE90, 0x1A60),  # vfnma.f32 s2,s0,s1
+)
+
+_FPU_CVT = (
+    (0xEEBD, 0x0AE0),  # vcvt.s32.f32 s0,s1
+    (0xEEBD, 0x0A60),  # vcvtr.s32.f32 s0,s1
+    (0xEEBC, 0x0AE0),  # vcvt.u32.f32 s0,s1
+    (0xEEBC, 0x0A60),  # vcvtr.u32.f32 s0,s1
+    (0xEEB8, 0x0AE0),  # vcvt.f32.s32 s0,s1
+    (0xEEB8, 0x0A60),  # vcvt.f32.u32 s0,s1
+    (0xEEBE, 0x0A44),  # vcvt.s16.f32 s0,s0,#8
+    (0xEEBF, 0x0A44),  # vcvt.u16.f32 s0,s0,#8
+    (0xEEBA, 0x0A44),  # vcvt.f32.s16 s0,s0,#8
+    (0xEEBB, 0x0A44),  # vcvt.f32.u16 s0,s0,#8
+)
+
+_FPU_CMP = (
+    (0xEEB4, 0x0A60),  # vcmp.f32 s0,s1
+    (0xEEB4, 0x0AE0),  # vcmpe.f32 s0,s1
+    (0xEEB5, 0x0A40),  # vcmp.f32 s0,#0.0
+    (0xEEB5, 0x0AC0),  # vcmpe.f32 s0,#0.0
+)
+
+
+def gen_fpu_arith(rng):
+    return h32(*rng.choice(_FPU_ARITH)), {}
+
+
+def gen_fpu_unary(rng):
+    return h32(0xEEB1, 0x0AE0), {}  # vsqrt.f32 s0,s1
+
+
+def gen_fpu_fma(rng):
+    return h32(*rng.choice(_FPU_FMA)), {}
+
+
+def gen_fpu_cvt(rng):
+    return h32(*rng.choice(_FPU_CVT)), {}
+
+
+def gen_fpu_cmp(rng):
+    return h32(*rng.choice(_FPU_CMP)), {}
+
+
 # 指令类注册表：名字 → 生成器
 CLASSES = {
     # ---- Tier A：16 位整数 ----
@@ -662,6 +734,12 @@ CLASSES = {
     'clz_rev_w':   gen_clz_rev_w,
     'extend_rot':  gen_extend_rot,
     'pkh':         gen_pkh,
+    # ---- FPU：单精度运算 / 转换 ----
+    'fpu_arith':   gen_fpu_arith,
+    'fpu_unary':   gen_fpu_unary,
+    'fpu_fma':     gen_fpu_fma,
+    'fpu_cvt':     gen_fpu_cvt,
+    'fpu_cmp':     gen_fpu_cmp,
 }
 
 
@@ -727,6 +805,21 @@ def run_case(rsp: Rsp, rng, cls_name: str, n_instrs: int,
         overrides.update(ov)
 
     vals = make_regs(rng, overrides)
+    if cls_name.startswith('fpu_'):
+        # 位模式语料覆盖 ±0、次正规、边界指数、Inf、QNaN/SNaN 与转换边界。
+        edge_f32 = (
+            0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x0080_0000,
+            0x0080_0001, 0x3F00_0000, 0x3F80_0000, 0xBF80_0000,
+            0x3F80_0001, 0x4000_0000, 0x4040_0000, 0x4F00_0000,
+            0x7F7F_FFFF, 0xFF7F_FFFF, 0x7F80_0000, 0xFF80_0000,
+            0x7FC0_0000, 0x7FC1_2345, 0x7F81_2345, 0xFFC0_0000,
+            0x7FFF_FFFF, 0xFFFF_FFFF,
+        )
+        for i in range(32):
+            s = rng.choice(edge_f32) if rng.random() < 0.7 else rng.getrandbits(32)
+            vals[f'd{i // 2}'] |= s << (32 * (i & 1))
+        vals['fpscr'] = ((rng.randrange(4) << 22) | (rng.randrange(2) << 24)
+                         | (rng.randrange(2) << 25))
     data_bytes = bytes(rng.getrandbits(8) for _ in range(DATA_SIZE))
     stack_bytes = bytes(rng.getrandbits(8) for _ in range(0x1000))
     # 分支类用 nop 垫后（分支可能跳入流后区域），其余类用随机字节作字面量池
@@ -763,6 +856,10 @@ def run_case(rsp: Rsp, rng, cls_name: str, n_instrs: int,
             if d[n] != u[n]:
                 diff[n] = (d[n], u[n])
         for n in ('sp', 'lr'):
+            if d[n] != u[n]:
+                diff[n] = (d[n], u[n])
+        for i in range(16):
+            n = f'd{i}'
             if d[n] != u[n]:
                 diff[n] = (d[n], u[n])
         if d['pc'] != u['pc']:
@@ -925,6 +1022,7 @@ def main() -> int:
         classes = sorted(CLASSES)
     elif args.classes == 'tierA':
         classes = [c for c in sorted(CLASSES) if not c.endswith('_w')
+                   and not c.startswith('fpu_')
                    and c not in ('dp_modimm', 'movw_movt', 'addw_subw',
                                  'mul_mla', 'div', 'mull_long', 'bitfield',
                                  'sat', 'sat16', 'clz_rev_w', 'extend_rot', 'pkh',

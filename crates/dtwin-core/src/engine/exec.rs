@@ -1592,6 +1592,10 @@ impl Executor {
                         FpArithOp::Vmls => fpu::f64_mul_add(fpu, a, b, c, true, false),
                         FpArithOp::Vnmls => fpu::f64_mul_add(fpu, a, b, c, true, true),
                         FpArithOp::Vnmla => fpu::f64_mul_add(fpu, a, b, c, false, true),
+                        FpArithOp::Vfma => fpu::f64_mul_add(fpu, a, b, c, false, false),
+                        FpArithOp::Vfms => fpu::f64_mul_add(fpu, a, b, c, true, false),
+                        FpArithOp::Vfnms => fpu::f64_mul_add(fpu, a, b, c, true, true),
+                        FpArithOp::Vfnma => fpu::f64_mul_add(fpu, a, b, c, false, true),
                     };
                     self.apply_fpu_flags(fpu, &flags);
                     fpu.write_d(*vd as usize, res);
@@ -1608,10 +1612,22 @@ impl Executor {
                             (r ^ (1 << 31), f)
                         }
                         FpArithOp::Vdiv => fpu::f32_div(fpu, a, b),
-                        FpArithOp::Vmla => fpu::f32_mul_add(fpu, a, b, c, false, false),
-                        FpArithOp::Vmls => fpu::f32_mul_add(fpu, a, b, c, true, false),
-                        FpArithOp::Vnmls => fpu::f32_mul_add(fpu, a, b, c, true, true),
-                        FpArithOp::Vnmla => fpu::f32_mul_add(fpu, a, b, c, false, true),
+                        FpArithOp::Vmla => {
+                            fpu::f32_mul_add_nonfused(fpu, a, b, c, false, false)
+                        }
+                        FpArithOp::Vmls => {
+                            fpu::f32_mul_add_nonfused(fpu, a, b, c, true, false)
+                        }
+                        FpArithOp::Vnmls => {
+                            fpu::f32_mul_add_nonfused(fpu, a, b, c, true, true)
+                        }
+                        FpArithOp::Vnmla => {
+                            fpu::f32_mul_add_nonfused(fpu, a, b, c, false, true)
+                        }
+                        FpArithOp::Vfma => fpu::f32_mul_add(fpu, a, b, c, false, false),
+                        FpArithOp::Vfms => fpu::f32_mul_add(fpu, a, b, c, true, false),
+                        FpArithOp::Vfnms => fpu::f32_mul_add(fpu, a, b, c, true, true),
+                        FpArithOp::Vfnma => fpu::f32_mul_add(fpu, a, b, c, false, true),
                     };
                     self.apply_fpu_flags(fpu, &flags);
                     fpu.write_s(*vd as usize, res);
@@ -1666,35 +1682,9 @@ impl Executor {
                         FpUnaryOp::Vabs => fpu.write_s(*vd as usize, v & !(1 << 31)),
                         FpUnaryOp::Vneg => fpu.write_s(*vd as usize, v ^ (1 << 31)),
                         FpUnaryOp::Vsqrt => {
-                            let f = f32::from_bits(v);
-                            if f.is_nan() {
-                                fpu.write_s(*vd as usize, fpu::quiet_nan(v));
-                            } else if f < 0.0 {
-                                self.apply_fpu_flags(
-                                    fpu,
-                                    &fpu::FpOpFlags {
-                                        ioc: true,
-                                        ..Default::default()
-                                    },
-                                );
-                                fpu.write_s(*vd as usize, fpu::DEFAULT_NAN_F32);
-                            } else {
-                                let r = f.sqrt();
-                                let mut flags = fpu::FpOpFlags::default();
-                                if fpu::is_denormal_f32(r.to_bits()) {
-                                    flags.ufc = true;
-                                    flags.ixc = true;
-                                }
-                                // IXC：f32 平方根不精确判定（f64 精确中间量，r 为 f32 精确值）
-                                if f != 0.0
-                                    && !f.is_infinite()
-                                    && (r as f64).mul_add(r as f64, -(f as f64)) != 0.0
-                                {
-                                    flags.ixc = true;
-                                }
-                                self.apply_fpu_flags(fpu, &flags);
-                                fpu.write_s(*vd as usize, r.to_bits());
-                            }
+                            let (res, flags) = fpu::f32_sqrt(fpu, v);
+                            self.apply_fpu_flags(fpu, &flags);
+                            fpu.write_s(*vd as usize, res);
                         }
                     }
                 }
@@ -1723,19 +1713,17 @@ impl Executor {
                         );
                     }
                 } else {
-                    let a = fpu.read_s(*vd as usize);
-                    let b = if *zero { 0 } else { fpu.read_s(*vm as usize) };
+                    let mut flags = fpu::FpOpFlags::default();
+                    let a = fpu::f32_flush_input(fpu, fpu.read_s(*vd as usize), &mut flags);
+                    let b = if *zero {
+                        0
+                    } else {
+                        fpu::f32_flush_input(fpu, fpu.read_s(*vm as usize), &mut flags)
+                    };
                     let (n, z, c, v, ioc) = self.fpu_compare_f32(a, b, *e);
                     fpu.set_nzcv(n, z, c, v);
-                    if ioc {
-                        self.apply_fpu_flags(
-                            fpu,
-                            &fpu::FpOpFlags {
-                                ioc: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
+                    flags.ioc = ioc;
+                    self.apply_fpu_flags(fpu, &flags);
                 }
                 ExecOutcome::Continue
             }
@@ -1744,12 +1732,14 @@ impl Executor {
                 match op {
                     FpCvtOp::S32ToF32 => {
                         let x = fpu.read_s(*vm as usize) as i32 as i64;
-                        let r = fpu::cvt_int_to_f32(fpu, x);
+                        let (r, flags) = fpu::cvt_int_to_f32(fpu, x);
+                        self.apply_fpu_flags(fpu, &flags);
                         fpu.write_s(*vd as usize, r.to_bits());
                     }
                     FpCvtOp::U32ToF32 => {
                         let x = fpu.read_s(*vm as usize) as i64;
-                        let r = fpu::cvt_int_to_f32(fpu, x);
+                        let (r, flags) = fpu::cvt_int_to_f32(fpu, x);
+                        self.apply_fpu_flags(fpu, &flags);
                         fpu.write_s(*vd as usize, r.to_bits());
                     }
                     FpCvtOp::F32ToS32 => {
@@ -3180,16 +3170,38 @@ mod tests {
         // f64：sqrt(9.0) 精确（IXC 为粘性位，先清零 FPSCR 再验证）
         h.cpu.fpu.fpscr = 0;
         h.cpu.fpu.write_d(1, 9.0f64.to_bits());
-        assert_eq!(h.exec_word(0xEEB1_0BC1), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(0), 3.0f64.to_bits());
+        assert_eq!(
+            h.exec_word(0xEEB1_0BC1),
+            ExecOutcome::Fault {
+                reason: crate::engine::FaultReason::UnimplementedInstr,
+            }
+        );
         assert_eq!(h.cpu.fpu.fpscr & (1 << 4), 0);
-        // f64：sqrt(2.0) 不精确 → IXC
-        h.cpu.fpu.write_d(1, 2.0f64.to_bits());
-        assert_eq!(h.exec_word(0xEEB1_0BC1), ExecOutcome::Continue);
-        assert_ne!(h.cpu.fpu.fpscr & (1 << 4), 0);
     }
 
     /// CPACR 门控：FPU 未使能（cpacr = 0）时浮点指令 → NOCP UsageFault
+    #[test]
+    fn golden_vsqrt_nan_and_directed_rounding() {
+        let mut h = crate::engine::test_util::Harness::new();
+        // 信号 NaN 安静化并置 IOC
+        h.cpu.fpu.write_s(1, 0x7F81_2345);
+        assert_eq!(h.exec_word(0xEEB1_0AE0), ExecOutcome::Continue);
+        assert_eq!(h.cpu.fpu.read_s(0), 0x7FC1_2345);
+        assert_ne!(h.cpu.fpu.fpscr & 1, 0);
+        // DN=1 时输出默认 NaN，安静 NaN 不置 IOC
+        h.cpu.fpu.fpscr = 1 << 25;
+        h.cpu.fpu.write_s(1, 0x7FC1_2345);
+        assert_eq!(h.exec_word(0xEEB1_0AE0), ExecOutcome::Continue);
+        assert_eq!(h.cpu.fpu.read_s(0), crate::engine::fpu::DEFAULT_NAN_F32);
+        assert_eq!(h.cpu.fpu.fpscr & 1, 0);
+        // RP：sqrt(2) 向上舍入到 0x3FB5_04F4，并置 IXC
+        h.cpu.fpu.fpscr = 1 << 22;
+        h.cpu.fpu.write_s(1, 2.0f32.to_bits());
+        assert_eq!(h.exec_word(0xEEB1_0AE0), ExecOutcome::Continue);
+        assert_eq!(h.cpu.fpu.read_s(0), 0x3FB5_04F4);
+        assert_ne!(h.cpu.fpu.fpscr & (1 << 4), 0);
+    }
+
     #[test]
     fn golden_cpacr_gate_fpu_disabled() {
         let mut h = crate::engine::test_util::Harness::new();

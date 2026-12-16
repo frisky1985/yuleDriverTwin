@@ -401,7 +401,7 @@ pub enum Instruction {
         shift_imm: u8,
     },
 
-    // ================= Phase 4: FPU (VFPv4-SP + F64 骨架) =================
+    // ================= Phase 4: FPU (VFPv4-SP，D 寄存器保留原始传送) =================
     /// VMOV Sd, Sm / Dd, Dm（寄存器间传送）
     FpVmovReg { sd: u8, sm: u8, double: bool },
     /// VMOV Sn, Rt / Rt, Sn（核心寄存器与单精度互传）
@@ -554,6 +554,10 @@ pub enum FpArithOp {
     Vmls,
     Vnmls,
     Vnmla,
+    Vfma,
+    Vfms,
+    Vfnms,
+    Vfnma,
     Vmul,
     Vnmul,
     Vadd,
@@ -1820,6 +1824,12 @@ impl Decoder {
             return Some(Instruction::FpVmovCore { rt, sn, to_core });
         }
 
+        // M4F 仅 FPv4-SP：本家族 sz=1 的算术、比较、VMOV 与转换均为未定义指令。
+        // 注意 VLDR/VSTR、VLDM/VSTM、VMOV D,Rt,Rt2 在其它解码入口，64 位原样传送仍合法。
+        if sz_is_double && (low & 0x10) == 0 && (low & 0x0E00) == 0x0A00 {
+            return Some(Instruction::Unimplemented { bits });
+        }
+
         let opc = (((top >> 7) & 1) << 2) | (((top >> 5) & 1) << 1) | ((top >> 4) & 1);
         // ---- 三寄存器运算（VMLA..VDIV）：低半字 bit4=0，bits[11:9]=101 ----
         if (low & 0x10) == 0 && (low & 0x0E00) == 0x0A00 {
@@ -1890,8 +1900,7 @@ impl Decoder {
                 // 子操作由低半字 bit6 区分（QEMU v11.0.2 探针实测）：
                 //   VFMA = Vd+Vn*Vm（bit6=0）；VFMS = Vd−Vn*Vm（bit6=1）
                 //   VFNMA = −(Vd+Vn*Vm)（bit6=1）；VFNMS = Vn*Vm−Vd（bit6=0）
-                // 语义分别复用既有 Vmla/Vmls/Vnmla/Vnmls（引擎乘加为融合单舍入，
-                // 与 FMA 硬件语义一致；VMLA 家族的融合近似为既有约定）。
+                // 使用独立 FMA 操作码，执行层采用融合单舍入；VMLA 家族走非融合路径。
                 5 if (top & 0x30) == 0x10 => {
                     let vd = if sz_is_double {
                         ((low >> 12) & 0xF) as u8
@@ -1909,9 +1918,9 @@ impl Decoder {
                         (((low & 0xF) as u8) << 1) | ((low >> 5) & 1) as u8
                     };
                     let op = if (low & 0x40) != 0 {
-                        FpArithOp::Vnmla // VFNMA = −(Vd+Vn*Vm)
+                        FpArithOp::Vfnma // VFNMA = −(Vd+Vn*Vm)
                     } else {
-                        FpArithOp::Vnmls // VFNMS = Vn*Vm−Vd
+                        FpArithOp::Vfnms // VFNMS = Vn*Vm−Vd
                     };
                     return Some(Instruction::FpArith3 {
                         op,
@@ -1938,9 +1947,9 @@ impl Decoder {
                         (((low & 0xF) as u8) << 1) | ((low >> 5) & 1) as u8
                     };
                     let op = if (low & 0x40) != 0 {
-                        FpArithOp::Vmls // VFMS = Vd−Vn*Vm
+                        FpArithOp::Vfms // VFMS = Vd−Vn*Vm
                     } else {
-                        FpArithOp::Vmla // VFMA = Vd+Vn*Vm
+                        FpArithOp::Vfma // VFMA = Vd+Vn*Vm
                     };
                     return Some(Instruction::FpArith3 {
                         op,
@@ -2065,28 +2074,8 @@ impl Decoder {
                 e: true,
                 zero: true,
             },
-            0b01111 => {
-                // VCVT F64↔F32：sz 决定方向；目标寄存器字段也随方向变化
-                if sz_is_double {
-                    // VCVT.F32.F64 Sd, Dm
-                    let sd = sp_vd(bits);
-                    let dm = dp_vm(bits);
-                    Instruction::FpCvt {
-                        op: FpCvtOp::F32ToF64,
-                        vd: sd,
-                        vm: dm,
-                    }
-                } else {
-                    // VCVT.F64.F32 Dd, Sm
-                    let dd = dp_vd(bits);
-                    let sm = sp_vm(bits);
-                    Instruction::FpCvt {
-                        op: FpCvtOp::F64ToF32,
-                        vd: dd,
-                        vm: sm,
-                    }
-                }
-            }
+            // F64↔F32 两个方向都需要双精度扩展；sz=0 的 VCVT.F64.F32 同样未定义。
+            0b01111 => Instruction::Unimplemented { bits },
             0b10000 | 0b10001 | 0b11000 | 0b11001 | 0b11010 | 0b11011 => {
                 // VCVT 整数↔浮点（1100x = U32，1101x = S32）
                 if sz_is_double {

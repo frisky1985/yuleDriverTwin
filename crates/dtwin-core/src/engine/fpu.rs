@@ -4,9 +4,8 @@
 //! 浮点运算语义（含异常标志 IOC/DZC/OFC/UFC/IXC）。
 //!
 //! 说明：
-//! - 双精度为骨架级支持（硬件 M4F 仅 VFPv4-SP），Dn 与 S(2n):S(2n+1) 别名。
-//! - 舍入模式：RN（默认）用原生 f32/f64 运算；RZ/RP/RM 通过 f64 中间量近似
-//!   （双精度定向舍入为骨架近似，见 `round_f64_per_mode` 注释）。
+//! - 双精度运算仅作内部骨架；M4F 指令层拒绝 F64 计算，Dn 与 S(2n):S(2n+1) 别名。
+//! - 单精度按精确结果与 RN 结果的关系实现 RN/RP/RM/RZ；双精度定向舍入仍为骨架实现。
 //! - IXC（不精确）检测：单精度用 f64 精确中间量比对；双精度用 u128 尾数分解
 //!   判断结果是否可无舍入表示（加法/减法/乘法精确可判，除法用整除性近似）。
 
@@ -179,15 +178,11 @@ pub struct FpOpFlags {
     pub ufc: bool,
     pub ixc: bool,
     pub idc: bool,
-    /// 饱和（VCVT 范围溢出 → FPSCR.QC）
+    /// 内部 f64 骨架保留的饱和标志；M4F VCVT 范围溢出使用 IOC。
     pub qc: bool,
 }
 
 impl FpOpFlags {
-    /// 判断输入是否含次正规数（输入非正规 → IDC）
-    fn probe_inputs_f32(&mut self, a: u32, b: u32) {
-        self.idc = is_denormal_f32(a) || is_denormal_f32(b);
-    }
     fn probe_inputs_f64(&mut self, a: u64, b: u64) {
         self.idc = is_denormal_f64(a) || is_denormal_f64(b);
     }
@@ -237,157 +232,286 @@ fn quiet_nan_f64(bits: u64) -> u64 {
 pub const DEFAULT_NAN_F32: u32 = 0x7FC0_0000;
 pub const DEFAULT_NAN_F64: u64 = 0x7FF8_0000_0000_0000;
 
-/// f32 加法（含 FPSCR 舍入模式与异常标志）
-pub fn f32_add(fpu: &FpuRegisters, a: u32, b: u32) -> (u32, FpOpFlags) {
+/// NaN 传播：信号 NaN 优先并置 IOC；DN=1 时统一返回默认 NaN。
+fn f32_nan_result(fpu: &FpuRegisters, values: &[u32]) -> Option<(u32, FpOpFlags)> {
     let mut flags = FpOpFlags::default();
-    flags.probe_inputs_f32(a, b);
-    if is_nan_f32(a) || is_nan_f32(b) {
-        flags.ioc = true;
-        let nan = if is_nan_f32(a) { a } else { b };
-        return (quiet_nan(nan), flags);
+    let mut selected = None;
+    for &v in values {
+        if is_signaling_nan_f32(v) {
+            flags.ioc = true;
+            selected = Some(v);
+            break;
+        }
+        if selected.is_none() && is_nan_f32(v) {
+            selected = Some(v);
+        }
+    }
+    let nan = selected?;
+    let res = if fpu.fpscr & (1 << 25) != 0 {
+        DEFAULT_NAN_F32
+    } else {
+        quiet_nan(nan)
+    };
+    Some((res, flags))
+}
+
+/// 非融合乘加的加数 NaN 具有传播优先级；任一输入为信号 NaN 仍置 IOC。
+fn f32_nonfused_nan_result(
+    fpu: &FpuRegisters,
+    addend: u32,
+    a: u32,
+    b: u32,
+) -> Option<(u32, FpOpFlags)> {
+    if !is_nan_f32(addend) {
+        return f32_nan_result(fpu, &[a, b]);
+    }
+    let flags = FpOpFlags {
+        ioc: [addend, a, b]
+            .iter()
+            .any(|&v| is_signaling_nan_f32(v)),
+        ..Default::default()
+    };
+    let res = if fpu.fpscr & (1 << 25) != 0 {
+        DEFAULT_NAN_F32
+    } else {
+        quiet_nan(addend)
+    };
+    Some((res, flags))
+}
+
+/// FZ 模式下将次正规输入当作有符号零，并记录 IDC。
+pub(crate) fn f32_flush_input(fpu: &FpuRegisters, bits: u32, flags: &mut FpOpFlags) -> u32 {
+    if fpu.flush_to_zero() && is_denormal_f32(bits) {
+        flags.idc = true;
+        bits & 0x8000_0000
+    } else {
+        bits
+    }
+}
+
+/// 按「精确结果与 RN 结果的关系」做定向舍入。
+fn round_f32_dir(mode: FpRounding, r: f32, rel: Ordering) -> f32 {
+    match mode {
+        FpRounding::Nearest => r,
+        FpRounding::PlusInf => match rel {
+            Ordering::Greater => next_up_f32(r),
+            _ => r,
+        },
+        FpRounding::MinusInf => match rel {
+            Ordering::Less => next_down_f32(r),
+            _ => r,
+        },
+        FpRounding::Zero => match rel {
+            Ordering::Greater if r.is_sign_negative() => next_up_f32(r),
+            Ordering::Less if !r.is_sign_negative() => next_down_f32(r),
+            _ => r,
+        },
+    }
+}
+
+/// 汇总舍入、溢出、下溢和 FZ 输出语义。
+fn f32_finish(
+    fpu: &FpuRegisters,
+    wide: f64,
+    rn: f32,
+    rel: Ordering,
+    mode: FpRounding,
+    flags: &mut FpOpFlags,
+) -> u32 {
+    let res = round_f32_dir(mode, rn, rel);
+    // OFC 取决于舍入后的指数：RN 已溢出，或定向舍入越过上界时才置位。
+    let overflow = rn.is_infinite() || res.is_infinite();
+    // f64 和式可能丢失最小正规数旁的微小残量；用精确关系补足舍入前微小判定。
+    let tiny_at_normal_boundary = (rn == f32::MIN_POSITIVE && rel == Ordering::Less)
+        || (rn == -f32::MIN_POSITIVE && rel == Ordering::Greater);
+    let tiny = (wide != 0.0 && wide.abs() < f32::MIN_POSITIVE as f64)
+        || tiny_at_normal_boundary;
+    let inexact = rel != Ordering::Equal;
+    if overflow {
+        flags.ofc = true;
+    }
+    if overflow || inexact {
+        flags.ixc = true;
+    }
+    if fpu.flush_to_zero() && tiny {
+        // ARM FZ：输出刷成有符号零并置 UFC；此路径不另置 IXC。
+        flags.ufc = true;
+        flags.ixc = false;
+        return res.to_bits() & 0x8000_0000;
+    }
+    if tiny && inexact {
+        flags.ufc = true;
+    }
+    res.to_bits()
+}
+
+/// f32 除法中精确商与 RN 结果的关系。r×b 在 f64 中对 f32 输入精确。
+fn f32_div_relation(a: f32, b: f32, r: f32) -> Ordering {
+    if r == 0.0 {
+        if a == 0.0 {
+            return Ordering::Equal;
+        }
+        return if a.is_sign_negative() == b.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if r.is_infinite() {
+        return if r.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let product = (r as f64) * (b as f64);
+    let a64 = a as f64;
+    if product == a64 {
+        return Ordering::Equal;
+    }
+    let r_above_exact = if b.is_sign_positive() {
+        product > a64
+    } else {
+        product < a64
+    };
+    if r_above_exact {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
+/// f32 二元运算公共路径：NaN/无效运算 → FZ 输入 → 精确关系舍入与标志。
+fn f32_binary(fpu: &FpuRegisters, a: u32, b: u32, op: BinOp) -> (u32, FpOpFlags) {
+    let mut flags = FpOpFlags::default();
+    let a = f32_flush_input(fpu, a, &mut flags);
+    let b = f32_flush_input(fpu, b, &mut flags);
+    if let Some((res, nan_flags)) = f32_nan_result(fpu, &[a, b]) {
+        flags.ioc |= nan_flags.ioc;
+        return (res, flags);
     }
     let ra = f32::from_bits(a);
     let rb = f32::from_bits(b);
-    let res = f32_binop_rounded(fpu, |x, y| x + y, |x, y| x + y, ra, rb, &mut flags);
-    (res.to_bits(), flags)
+    let invalid = match op {
+        BinOp::Add => {
+            ra.is_infinite()
+                && rb.is_infinite()
+                && ra.is_sign_negative() != rb.is_sign_negative()
+        }
+        BinOp::Sub => {
+            ra.is_infinite()
+                && rb.is_infinite()
+                && ra.is_sign_negative() == rb.is_sign_negative()
+        }
+        BinOp::Mul => {
+            (ra == 0.0 && rb.is_infinite()) || (rb == 0.0 && ra.is_infinite())
+        }
+        BinOp::Div => (ra == 0.0 && rb == 0.0) || (ra.is_infinite() && rb.is_infinite()),
+    };
+    if invalid {
+        flags.ioc = true;
+        return (DEFAULT_NAN_F32, flags);
+    }
+    if matches!(op, BinOp::Div) && rb == 0.0 && ra.is_finite() && ra != 0.0 {
+        flags.dzc = true;
+        return (0x7F80_0000 | ((a ^ b) & 0x8000_0000), flags);
+    }
+    let mut rn = match op {
+        BinOp::Add => ra + rb,
+        BinOp::Sub => ra - rb,
+        BinOp::Mul => ra * rb,
+        BinOp::Div => ra / rb,
+    };
+    // 剩余含 Inf 的形式均为精确结果（无效形式已在上面拦截）。
+    if ra.is_infinite() || rb.is_infinite() {
+        return (rn.to_bits(), flags);
+    }
+    let wide = match op {
+        BinOp::Add => ra as f64 + rb as f64,
+        BinOp::Sub => ra as f64 - rb as f64,
+        BinOp::Mul => ra as f64 * rb as f64,
+        BinOp::Div => ra as f64 / rb as f64,
+    };
+    if wide == 0.0
+        && fpu.rounding_mode() == FpRounding::MinusInf
+        && matches!(op, BinOp::Add | BinOp::Sub)
+    {
+        let effective_b_negative = rb.is_sign_negative() ^ matches!(op, BinOp::Sub);
+        if ra != 0.0 || rb != 0.0 || ra.is_sign_negative() != effective_b_negative {
+            rn = -0.0;
+        }
+    }
+    let rel = match op {
+        BinOp::Add => f64_add_relation(ra as f64, rb as f64, rn as f64),
+        BinOp::Sub => f64_add_relation(ra as f64, -(rb as f64), rn as f64),
+        BinOp::Mul => f64_mul_relation(ra as f64, rb as f64, rn as f64),
+        BinOp::Div => f32_div_relation(ra, rb, rn),
+    };
+    let res = f32_finish(fpu, wide, rn, rel, fpu.rounding_mode(), &mut flags);
+    (res, flags)
+}
+
+/// f32 加法（含 FPSCR 舍入模式与异常标志）
+pub fn f32_add(fpu: &FpuRegisters, a: u32, b: u32) -> (u32, FpOpFlags) {
+    f32_binary(fpu, a, b, BinOp::Add)
 }
 
 /// f32 减法
 pub fn f32_sub(fpu: &FpuRegisters, a: u32, b: u32) -> (u32, FpOpFlags) {
-    let mut flags = FpOpFlags::default();
-    flags.probe_inputs_f32(a, b);
-    if is_nan_f32(a) || is_nan_f32(b) {
-        flags.ioc = true;
-        let nan = if is_nan_f32(a) { a } else { b };
-        return (quiet_nan(nan), flags);
-    }
-    let ra = f32::from_bits(a);
-    let rb = f32::from_bits(b);
-    let res = f32_binop_rounded(fpu, |x, y| x - y, |x, y| x - y, ra, rb, &mut flags);
-    (res.to_bits(), flags)
+    f32_binary(fpu, a, b, BinOp::Sub)
 }
 
 /// f32 乘法
 pub fn f32_mul(fpu: &FpuRegisters, a: u32, b: u32) -> (u32, FpOpFlags) {
-    let mut flags = FpOpFlags::default();
-    flags.probe_inputs_f32(a, b);
-    if is_nan_f32(a) || is_nan_f32(b) {
-        flags.ioc = true;
-        let nan = if is_nan_f32(a) { a } else { b };
-        return (quiet_nan(nan), flags);
-    }
-    let ra = f32::from_bits(a);
-    let rb = f32::from_bits(b);
-    let res = f32_binop_rounded(fpu, |x, y| x * y, |x, y| x * y, ra, rb, &mut flags);
-    (res.to_bits(), flags)
+    f32_binary(fpu, a, b, BinOp::Mul)
 }
 
 /// f32 除法（除零 → DZC）
 pub fn f32_div(fpu: &FpuRegisters, a: u32, b: u32) -> (u32, FpOpFlags) {
+    f32_binary(fpu, a, b, BinOp::Div)
+}
+
+/// f32 平方根（NaN/DN、FZ 输入、IOC/IXC 与 FPSCR 舍入模式）
+pub fn f32_sqrt(fpu: &FpuRegisters, bits: u32) -> (u32, FpOpFlags) {
     let mut flags = FpOpFlags::default();
-    flags.probe_inputs_f32(a, b);
-    if is_nan_f32(a) || is_nan_f32(b) {
+    if let Some(nan) = f32_nan_result(fpu, &[bits]) {
+        return nan;
+    }
+    let bits = f32_flush_input(fpu, bits, &mut flags);
+    let value = f32::from_bits(bits);
+    if value < 0.0 {
         flags.ioc = true;
-        let nan = if is_nan_f32(a) { a } else { b };
-        return (quiet_nan(nan), flags);
+        return (DEFAULT_NAN_F32, flags);
     }
-    let ra = f32::from_bits(a);
-    let rb = f32::from_bits(b);
-    if rb == 0.0 && ra != 0.0 {
-        flags.dzc = true;
-        let res = if ra > 0.0 {
-            f32::INFINITY
-        } else {
-            f32::NEG_INFINITY
-        };
-        // 除零结果按 ARM 语义为 ±Inf（被除数为 0/0 时由 NaN 分支处理）
-        return (res.to_bits(), flags);
+    if value == 0.0 || value.is_infinite() {
+        return (bits, flags);
     }
-    let res = f32_binop_rounded(fpu, |x, y| x / y, |x, y| x / y, ra, rb, &mut flags);
-    (res.to_bits(), flags)
-}
-
-/// 按 FPSCR 舍入模式计算 f32 二元运算
-///
-/// - RN（默认）：原生 f32 运算（正确舍入）。
-/// - RZ/RP/RM：经 f64 精确中间量再定向舍入（常规指数范围内 f32 二元运算
-///   在 f64 中可精确表示，无双重舍入；极端指数差场景为骨架近似）。
-fn f32_binop_rounded<FN, FW>(
-    fpu: &FpuRegisters,
-    op_narrow: FN,
-    op_wide: FW,
-    a: f32,
-    b: f32,
-    flags: &mut FpOpFlags,
-) -> f32
-where
-    FN: Fn(f32, f32) -> f32,
-    FW: Fn(f64, f64) -> f64,
-{
-    let wide = op_wide(a as f64, b as f64);
-    let res = if fpu.rounding_mode() == FpRounding::Nearest {
-        op_narrow(a, b)
+    let rn = value.sqrt();
+    let square = (rn as f64) * (rn as f64);
+    let value64 = value as f64;
+    let rel = if square == value64 {
+        Ordering::Equal
+    } else if square > value64 {
+        Ordering::Less
     } else {
-        round_f64_per_mode_f32(fpu.rounding_mode(), wide)
+        Ordering::Greater
     };
-    f32_flags_common(a, b, res, wide, flags);
-    if fpu.flush_to_zero() && is_denormal_f32(res.to_bits()) {
-        return 0.0;
-    }
-    res
-}
-
-/// f32 运算通用标志（溢出/次正规/不精确）
-///
-/// 不精确判定：f32 结果与 f64 中间量比对。常规指数范围内 f64 对 f32 二元运算
-/// 精确，判定可靠；除法 f64 商本身可能已舍入，属骨架近似（正常测试值可靠）。
-fn f32_flags_common(a: f32, b: f32, res: f32, wide: f64, flags: &mut FpOpFlags) {
-    if res.is_infinite() && !a.is_infinite() && !b.is_infinite() {
-        flags.ofc = true;
+    if rel != Ordering::Equal {
         flags.ixc = true;
     }
-    if is_denormal_f32(res.to_bits()) {
-        flags.ufc = true;
-        flags.ixc = true;
-    }
-    if (res as f64) != wide {
-        flags.ixc = true;
-    }
+    let res = round_f32_dir(fpu.rounding_mode(), rn, rel);
+    (res.to_bits(), flags)
 }
 
 /// 从 f64 按舍入模式取 f32（next_up/next_down 逐位调整）
 fn round_f64_per_mode_f32(mode: FpRounding, v: f64) -> f32 {
-    let r = v as f32; // 先 RN
-    match mode {
-        FpRounding::Nearest => r,
-        FpRounding::Zero => {
-            if v >= 0.0 {
-                if r > v as f32 {
-                    next_down_f32(r)
-                } else {
-                    r
-                }
-            } else if r < v as f32 {
-                next_up_f32(r)
-            } else {
-                r
-            }
-        }
-        FpRounding::PlusInf => {
-            if r < v as f32 {
-                next_up_f32(r)
-            } else {
-                r
-            }
-        }
-        FpRounding::MinusInf => {
-            if r > v as f32 {
-                next_down_f32(r)
-            } else {
-                r
-            }
-        }
-    }
+    let rn = v as f32;
+    let rel = if v.is_nan() {
+        Ordering::Equal
+    } else {
+        v.partial_cmp(&(rn as f64)).unwrap_or(Ordering::Equal)
+    };
+    round_f32_dir(mode, rn, rel)
 }
 
 /// 下一个（向 +∞ 方向）可表示的 f32
@@ -420,7 +544,7 @@ fn next_down_f32(f: f32) -> f32 {
     }
 }
 
-/// f32 乘加（VMLA/VMLS 等，融合单舍入）
+/// f32 融合乘加（VFMA/VFMS/VFNMA/VFNMS，单舍入）
 pub fn f32_mul_add(
     fpu: &FpuRegisters,
     a: u32,
@@ -430,39 +554,103 @@ pub fn f32_mul_add(
     neg_acc: bool,
 ) -> (u32, FpOpFlags) {
     let mut flags = FpOpFlags::default();
-    flags.probe_inputs_f32(a, b);
-    flags.probe_inputs_f32(c, 0);
+    let a = f32_flush_input(fpu, a, &mut flags);
+    let b = f32_flush_input(fpu, b, &mut flags);
+    let c = f32_flush_input(fpu, c, &mut flags);
+    // 融合乘积取反只改变第一乘数，第二乘数符号不变。
+    let nan_a = if neg_prod ^ neg_acc { a ^ 0x8000_0000 } else { a };
+    let nan_c = if neg_acc { c ^ 0x8000_0000 } else { c };
     let ra = f32::from_bits(a);
     let rb = f32::from_bits(b);
     let rc = f32::from_bits(c);
-    if is_nan_f32(a) || is_nan_f32(b) || is_nan_f32(c) {
+    // 加数 SNaN 优先传播；无效乘积优先于 QNaN 加数，但不能吞掉 SNaN。
+    if is_signaling_nan_f32(nan_c) {
         flags.ioc = true;
-        let nan = if is_nan_f32(a) {
-            a
-        } else if is_nan_f32(b) {
-            b
+        let res = if fpu.fpscr & (1 << 25) != 0 {
+            DEFAULT_NAN_F32
         } else {
-            c
+            quiet_nan(nan_c)
         };
-        return (quiet_nan(nan), flags);
+        return (res, flags);
     }
-    // 融合乘加：Rust mul_add 即 fused（单舍入）
-    let (pa, pb) = if neg_prod { (-ra, rb) } else { (ra, rb) };
-    let res = pa.mul_add(pb, rc);
-    let res = if neg_acc { -res } else { res };
-    // 溢出/次正规/不精确：mul_add 的精确结果可通过 f64 对比近似（f32 融合乘加在常规范围）
-    if res.is_infinite() && !ra.is_infinite() && !rb.is_infinite() && !rc.is_infinite() {
-        flags.ofc = true;
-        flags.ixc = true;
+    if (ra == 0.0 && rb.is_infinite()) || (rb == 0.0 && ra.is_infinite()) {
+        flags.ioc = true;
+        return (DEFAULT_NAN_F32, flags);
     }
-    if is_denormal_f32(res.to_bits()) {
-        flags.ufc = true;
-        flags.ixc = true;
+    if let Some((res, nan_flags)) = f32_nan_result(fpu, &[nan_c, nan_a, b]) {
+        flags.ioc |= nan_flags.ioc;
+        return (res, flags);
     }
-    if fpu.flush_to_zero() && is_denormal_f32(res.to_bits()) {
-        return (0.0f32.to_bits(), flags);
+    let pa = if neg_prod { -ra } else { ra };
+    let product_is_inf = pa.is_infinite() || rb.is_infinite();
+    let product_negative = pa.is_sign_negative() ^ rb.is_sign_negative();
+    if product_is_inf
+        && rc.is_infinite()
+        && product_negative != rc.is_sign_negative()
+    {
+        flags.ioc = true;
+        return (DEFAULT_NAN_F32, flags);
     }
-    (res.to_bits(), flags)
+    let rc_is_inf = rc.is_infinite();
+    // 取反形式等价于对乘积和加数同时取反后再做融合运算；
+    // 这样精确零的符号也遵循当前舍入模式，而不是机械翻转 RN 的 +0。
+    let (pa, rc) = if neg_acc { (-pa, -rc) } else { (pa, rc) };
+    let mut rn = pa.mul_add(rb, rc);
+    if product_is_inf || rc_is_inf {
+        return (rn.to_bits(), flags);
+    }
+    // f32 乘积在 f64 中精确；再用精确加法关系判定融合结果的舍入方向。
+    let product = (pa as f64) * (rb as f64);
+    let wide = product + rc as f64;
+    if wide == 0.0
+        && fpu.rounding_mode() == FpRounding::MinusInf
+        && (product != 0.0
+            || rc != 0.0
+            || product.is_sign_negative() != rc.is_sign_negative())
+    {
+        rn = -0.0;
+    }
+    let rel = f64_add_relation(product, rc as f64, rn as f64);
+    let res = f32_finish(fpu, wide, rn, rel, fpu.rounding_mode(), &mut flags);
+    (res, flags)
+}
+
+/// f32 非融合乘加（VMLA/VMLS/VNMLA/VNMLS）：乘法与加法各舍入一次，
+/// 中间乘积的 UFC/IXC 等异常必须保留，即使最终和已回到正规数范围。
+pub fn f32_mul_add_nonfused(
+    fpu: &FpuRegisters,
+    a: u32,
+    b: u32,
+    c: u32,
+    neg_prod: bool,
+    neg_acc: bool,
+) -> (u32, FpOpFlags) {
+    // 先按原乘数舍入乘积，再翻转乘积符号；即使最终传播 NaN，也保留乘积异常。
+    let product_negated = neg_prod ^ neg_acc;
+    let c = if neg_acc { c ^ 0x8000_0000 } else { c };
+    let (product, mut flags) = f32_mul(fpu, a, b);
+    let product = if product_negated {
+        product ^ 0x8000_0000
+    } else {
+        product
+    };
+    let c = f32_flush_input(fpu, c, &mut flags);
+    // 非融合乘积的取反作用于乘积结果，因此两个乘数的传播 NaN 都随乘积翻符号。
+    let nan_a = if product_negated { a ^ 0x8000_0000 } else { a };
+    let nan_b = if product_negated { b ^ 0x8000_0000 } else { b };
+    if let Some((res, nan_flags)) = f32_nonfused_nan_result(fpu, c, nan_a, nan_b) {
+        flags.ioc |= nan_flags.ioc;
+        return (res, flags);
+    }
+    let (res, add_flags) = f32_add(fpu, c, product);
+    flags.ioc |= add_flags.ioc;
+    flags.dzc |= add_flags.dzc;
+    flags.ofc |= add_flags.ofc;
+    flags.ufc |= add_flags.ufc;
+    flags.ixc |= add_flags.ixc;
+    flags.idc |= add_flags.idc;
+    flags.qc |= add_flags.qc;
+    (res, flags)
 }
 
 // ==================== 双精度（骨架） ====================
@@ -1015,7 +1203,9 @@ fn f64_mul_relation(a: f64, b: f64, r: f64) -> Ordering {
     if a.is_sign_negative() ^ b.is_sign_negative() {
         sig = -sig;
     }
-    cmp_exact_vs_f64(sig, ea + eb, 0, ea + eb, false, r)
+    // 两个 53 位尾数相乘后，值 = sig × 2^(ea+eb-104)；
+    // cmp_exact_vs_f64 的指数帧为 exp-52，因此这里须再减 52。
+    cmp_exact_vs_f64(sig, ea + eb - 52, 0, ea + eb - 52, false, r)
 }
 
 /// 除法：关系近似判定（余数符号法）。
@@ -1054,8 +1244,13 @@ fn f64_div_relation(a: f64, b: f64, r: f64) -> Ordering {
 // ==================== VCVT 转换（整数 ↔ 浮点） ====================
 
 /// 整数 → f32（按 FPSCR 舍入模式；整数在 f64 中精确，无双重舍入）
-pub fn cvt_int_to_f32(fpu: &FpuRegisters, x: i64) -> f32 {
-    round_f64_per_mode_f32(fpu.rounding_mode(), x as f64)
+pub fn cvt_int_to_f32(fpu: &FpuRegisters, x: i64) -> (f32, FpOpFlags) {
+    let res = round_f64_per_mode_f32(fpu.rounding_mode(), x as f64);
+    let flags = FpOpFlags {
+        ixc: res as f64 != x as f64,
+        ..Default::default()
+    };
+    (res, flags)
 }
 
 /// 整数 → f64（i32/u32 在 f64 中精确）
@@ -1065,15 +1260,16 @@ pub fn cvt_int_to_f64(x: i64) -> f64 {
 
 /// f32 → 有符号/无符号 32 位整数
 ///
-/// `round_nearest`：true = VCVTR（就近舍入），false = VCVT（朝零舍入）。
-/// 语义：NaN → 0 + IOC；越界 → 饱和 + QC；舍入发生 → IXC。
+/// `round_nearest`：true = VCVTR（按 FPSCR.RMode 舍入），false = VCVT（朝零舍入）。
+/// 语义：NaN → 0 + IOC；越界 → 饱和 + IOC；舍入发生 → IXC。
 pub fn cvt_f32_to_int(
-    _fpu: &FpuRegisters,
+    fpu: &FpuRegisters,
     bits: u32,
     signed: bool,
     round_nearest: bool,
 ) -> (u32, FpOpFlags) {
     let mut flags = FpOpFlags::default();
+    let bits = f32_flush_input(fpu, bits, &mut flags);
     let f = f32::from_bits(bits);
     if f.is_nan() {
         flags.ioc = true;
@@ -1081,17 +1277,22 @@ pub fn cvt_f32_to_int(
     }
     let fv = f as f64;
     let rounded = if round_nearest {
-        f.round_ties_even() as f64
+        (match fpu.rounding_mode() {
+            FpRounding::Nearest => f.round_ties_even(),
+            FpRounding::PlusInf => f.ceil(),
+            FpRounding::MinusInf => f.floor(),
+            FpRounding::Zero => f.trunc(),
+        }) as f64
     } else {
         f.trunc() as f64
     };
     if signed {
-        if fv > 2147483647.0 || (f.is_infinite() && f > 0.0) {
-            flags.qc = true;
+        if rounded > 2147483647.0 {
+            flags.ioc = true;
             return (0x7FFF_FFFF, flags);
         }
-        if fv < -2147483648.0 || (f.is_infinite() && f < 0.0) {
-            flags.qc = true;
+        if rounded < -2147483648.0 {
+            flags.ioc = true;
             return (0x8000_0000, flags);
         }
         if rounded != fv {
@@ -1099,12 +1300,12 @@ pub fn cvt_f32_to_int(
         }
         (rounded as i64 as u32, flags)
     } else {
-        if fv > 4294967295.0 || (f.is_infinite() && f > 0.0) {
-            flags.qc = true;
+        if rounded > 4294967295.0 {
+            flags.ioc = true;
             return (0xFFFF_FFFF, flags);
         }
-        if fv < 0.0 {
-            flags.qc = true;
+        if rounded < 0.0 {
+            flags.ioc = true;
             return (0, flags);
         }
         if rounded != fv {
@@ -1192,8 +1393,8 @@ pub fn cvt_f64_to_f32(fpu: &FpuRegisters, bits: u64) -> (u32, FpOpFlags) {
 
 // ==================== VCVT 定点转换（P4-补） ====================
 
-/// f32 → 定点（VCVT.S16.F32 等）：按 FPSCR 舍入模式取整(Sm × 2^fbits)，
-/// 饱和到目标宽度（超出范围 → FPSCR.QC）。NaN → 0 + IOC；舍入发生 → IXC。
+/// f32 → 定点（VCVT.S16.F32 等）：固定朝零取整(Sm × 2^fbits)，
+/// 饱和到目标宽度（超出范围 → IOC）。NaN → 0 + IOC；舍入发生 → IXC。
 /// 注意：×2^fbits 为 2 的幂缩放，f64 中间量精确。
 pub fn cvt_f32_to_fixed(
     fpu: &FpuRegisters,
@@ -1203,37 +1404,31 @@ pub fn cvt_f32_to_fixed(
     width: u8,
 ) -> (u32, FpOpFlags) {
     let mut flags = FpOpFlags::default();
+    let bits = f32_flush_input(fpu, bits, &mut flags);
     let f = f32::from_bits(bits);
     if f.is_nan() {
         flags.ioc = true;
         return (0, flags);
     }
     let scaled = (f as f64) * ((1u64 << fbits) as f64);
-    let rounded = match fpu.rounding_mode() {
-        FpRounding::Nearest => scaled.round_ties_even(),
-        FpRounding::Zero => scaled.trunc(),
-        FpRounding::PlusInf => scaled.ceil(),
-        FpRounding::MinusInf => scaled.floor(),
-    };
+    let rounded = scaled.trunc();
     let (min, max) = if signed {
         (-(1i64 << (width - 1)), (1i64 << (width - 1)) - 1)
     } else {
         (0, (1i64 << width) - 1)
     };
-    let (val, saturated) = if f.is_infinite() || rounded > max as f64 {
-        (max, true)
-    } else if rounded < min as f64 {
-        (min, true)
-    } else {
-        (rounded as i64, false)
-    };
-    if saturated {
-        flags.qc = true;
+    if rounded > max as f64 {
+        flags.ioc = true;
+        return (max as u32, flags);
+    }
+    if rounded < min as f64 {
+        flags.ioc = true;
+        return (min as u32, flags);
     }
     if rounded != scaled {
         flags.ixc = true;
     }
-    (val as u32, flags)
+    (rounded as i64 as u32, flags)
 }
 
 /// 定点 → f32（VCVT.F32.S16 等）：符号/零扩展值 ÷ 2^fbits（2 的幂，f64 精确），
@@ -1303,22 +1498,515 @@ mod tests {
         let (res, flags) = f32_add(&fpu, 0x3F80_0000, 0x4000_0000);
         assert_eq!(res, 0x4040_0000);
         assert!(!flags.ioc && !flags.ixc && !flags.ofc && !flags.ufc && !flags.dzc);
-        // NaN 输入 → IOC
-        let (res, flags) = f32_add(&fpu, 0x7FC0_0000, 0x3F80_0000);
-        assert!(is_nan_f32(res));
-        assert!(flags.ioc);
+        // 安静 NaN 原样传播，不置 IOC（Unicorn/QEMU golden）
+        let (res, flags) = f32_add(&fpu, 0x7FC1_2345, 0x3F80_0000);
+        assert_eq!(res, 0x7FC1_2345);
+        assert!(!flags.ioc && !flags.ixc);
+        // 信号 NaN 安静化并置 IOC
+        let (res, flags) = f32_add(&fpu, 0x7F81_2345, 0x3F80_0000);
+        assert_eq!(res, 0x7FC1_2345);
+        assert!(flags.ioc && !flags.ixc);
         // 溢出：MAX + MAX → Inf + OFC + IXC
         let (res, flags) = f32_add(&fpu, 0x7F7F_FFFF, 0x7F7F_FFFF);
-        assert!(res == f32::INFINITY.to_bits());
+        assert_eq!(res, f32::INFINITY.to_bits());
         assert!(flags.ofc && flags.ixc);
+    }
+
+    #[test]
+    fn f32_nan_priority_and_default_nan() {
+        let mut fpu = FpuRegisters::new();
+        // 任一操作数为信号 NaN 时优先传播该 NaN，即使另一操作数先出现且为安静 NaN
+        let (res, flags) = f32_add(&fpu, 0x7FC1_1111, 0x7F82_2222);
+        assert_eq!(res, 0x7FC2_2222);
+        assert!(flags.ioc);
+        // DN=1：所有 NaN 结果使用默认 NaN；信号 NaN 仍置 IOC
+        fpu.fpscr = 1 << 25;
+        let (res, flags) = f32_add(&fpu, 0x7FC1_1111, 0x3F80_0000);
+        assert_eq!(res, DEFAULT_NAN_F32);
+        assert!(!flags.ioc);
+        let (res, flags) = f32_add(&fpu, 0x7F82_2222, 0x3F80_0000);
+        assert_eq!(res, DEFAULT_NAN_F32);
+        assert!(flags.ioc);
+    }
+
+    #[test]
+    fn f32_nan_result_preserves_flush_input_idc() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 1 << 24;
+        let (res, flags) = f32_mul(&fpu, 0x007F_FFFF, 0x7FC0_0000);
+        assert_eq!(res, 0x7FC0_0000);
+        assert!(flags.idc && !flags.ioc && !flags.ixc);
+    }
+
+    #[test]
+    fn f32_invalid_operations_set_ioc_without_ixc() {
+        let fpu = FpuRegisters::new();
+        let inf = 0x7F80_0000;
+        let results = [
+            f32_sub(&fpu, inf, inf),
+            f32_mul(&fpu, 0, inf),
+            f32_div(&fpu, 0, 0),
+            f32_div(&fpu, inf, inf),
+        ];
+        for (res, flags) in results {
+            assert_eq!(res, DEFAULT_NAN_F32);
+            assert!(flags.ioc);
+            assert!(!flags.ixc && !flags.dzc && !flags.ofc && !flags.ufc);
+        }
     }
 
     #[test]
     fn f32_div_zero() {
         let fpu = FpuRegisters::new();
-        let (res, flags) = f32_div(&fpu, 0x3F80_0000, 0x0000_0000);
-        assert_eq!(res, f32::INFINITY.to_bits());
-        assert!(flags.dzc);
+        let cases = [
+            (0x3F80_0000, 0x0000_0000, 0x7F80_0000),
+            (0x3F80_0000, 0x8000_0000, 0xFF80_0000),
+            (0xBF80_0000, 0x0000_0000, 0xFF80_0000),
+            (0xBF80_0000, 0x8000_0000, 0x7F80_0000),
+        ];
+        for (a, b, expected) in cases {
+            let (res, flags) = f32_div(&fpu, a, b);
+            assert_eq!(res, expected);
+            assert!(flags.dzc && !flags.ioc && !flags.ixc);
+        }
+    }
+
+    #[test]
+    fn f32_denormal_and_flush_to_zero_flags() {
+        let mut fpu = FpuRegisters::new();
+        // 精确次正规结果不是下溢异常
+        let (res, flags) = f32_mul(&fpu, 0x0080_0000, 0x3F00_0000);
+        assert_eq!(res, 0x0040_0000);
+        assert!(!flags.ufc && !flags.ixc && !flags.idc);
+        // 非精确次正规结果置 UFC+IXC
+        let (res, flags) = f32_div(&fpu, 0x0080_0000, 0x4040_0000);
+        assert_eq!(res, 0x002A_AAAB);
+        assert!(flags.ufc && flags.ixc);
+        // FZ：次正规输入按有符号零处理并置 IDC
+        fpu.fpscr = 1 << 24;
+        let (res, flags) = f32_add(&fpu, 0x0000_0001, 0x3F80_0000);
+        assert_eq!(res, 0x3F80_0000);
+        assert!(flags.idc && !flags.ixc && !flags.ufc);
+        // FZ：次正规输出刷成有符号零，只置 UFC（含精确次正规输出）
+        let (res, flags) = f32_mul(&fpu, 0x0080_0000, 0x3F00_0000);
+        assert_eq!(res, 0);
+        assert!(flags.ufc && !flags.ixc);
+        let (res, flags) = f32_div(&fpu, 0x8080_0000, 0x4040_0000);
+        assert_eq!(res, 0x8000_0000);
+        assert!(flags.ufc && !flags.ixc);
+    }
+
+    #[test]
+    fn f32_directed_rounding_and_absorbed_operands() {
+        let mut fpu = FpuRegisters::new();
+        // 1/3：RP 向上，RM/RZ 向下（QEMU golden）
+        fpu.fpscr = 1 << 22;
+        let (res, flags) = f32_div(&fpu, 0x3F80_0000, 0x4040_0000);
+        assert_eq!(res, 0x3EAA_AAAB);
+        assert!(flags.ixc);
+        fpu.fpscr = 2 << 22;
+        assert_eq!(f32_div(&fpu, 0x3F80_0000, 0x4040_0000).0, 0x3EAA_AAAA);
+        // 有限定向溢出仍置 OFC，且结果不是 Inf
+        fpu.fpscr = 2 << 22;
+        let (res, flags) = f32_add(&fpu, 0x7F7F_FFFF, 0x7F7F_FFFF);
+        assert_eq!(res, 0x7F7F_FFFF);
+        assert!(flags.ofc && flags.ixc);
+        // 极小加数被 RN 吸收仍是不精确；RP 必须向下一可表示值调整
+        fpu.fpscr = 1 << 22;
+        let (res, flags) = f32_add(&fpu, 0x3F80_0000, 1);
+        assert_eq!(res, 0x3F80_0001);
+        assert!(flags.ixc);
+        // -1 + 最小次正规数：RZ 向零调整到 0xBF7F_FFFF
+        fpu.fpscr = 3 << 22;
+        assert_eq!(f32_add(&fpu, 0xBF80_0000, 1).0, 0xBF7F_FFFF);
+    }
+
+    #[test]
+    fn f32_overflow_uses_rounded_result() {
+        let mut fpu = FpuRegisters::new();
+        // MAX + 最小次正规数：精确结果略大于 MAX，但仅 RP 的舍入结果溢出。
+        let cases = [
+            (0, 0x7F7F_FFFF, false),
+            (1 << 22, 0x7F80_0000, true),
+            (2 << 22, 0x7F7F_FFFF, false),
+            (3 << 22, 0x7F7F_FFFF, false),
+        ];
+        for (fpscr, expected, ofc) in cases {
+            fpu.fpscr = fpscr;
+            let (res, flags) = f32_add(&fpu, 0x7F7F_FFFF, 1);
+            assert_eq!(res, expected, "FPSCR={fpscr:#x}");
+            assert_eq!(flags.ofc, ofc, "FPSCR={fpscr:#x}");
+            assert!(flags.ixc, "FPSCR={fpscr:#x}");
+        }
+    }
+
+    #[test]
+    fn f32_exact_cancellation_zero_sign() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 2 << 22;
+        let (res, flags) = f32_add(&fpu, 0x4080_0000, 0xC080_0000);
+        assert_eq!(res, 0x8000_0000);
+        assert!(!flags.ixc);
+        assert_eq!(f32_add(&fpu, 0, 0).0, 0);
+        assert_eq!(f32_add(&fpu, 0x8000_0000, 0x8000_0000).0, 0x8000_0000);
+    }
+
+    #[test]
+    fn f32_fma_exact_cancellation_zero_sign() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 2 << 22;
+        let (res, flags) = f32_mul_add(
+            &fpu,
+            0x46DC_5450,
+            0xBF80_0000,
+            0xC6DC_5450,
+            true,
+            false,
+        );
+        assert_eq!(res, 0x8000_0000);
+        assert!(!flags.ixc);
+        assert_eq!(f32_mul_add(&fpu, 0, 0x3F80_0000, 0, false, false).0, 0);
+        assert_eq!(
+            f32_mul_add(&fpu, 0x8000_0000, 0x3F80_0000, 0x8000_0000, false, false).0,
+            0x8000_0000
+        );
+    }
+
+    #[test]
+    fn f32_fused_snan_addend_precedes_invalid_product() {
+        let fpu = FpuRegisters::new();
+        let (res, flags) = f32_mul_add(
+            &fpu,
+            0,
+            0x7F80_0000,
+            0x7F81_2345,
+            false,
+            false,
+        );
+        assert_eq!(res, 0x7FC1_2345);
+        assert!(flags.ioc);
+    }
+
+    #[test]
+    fn f32_fused_fz_invalid_product_precedes_qnan() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 1 << 24;
+        let (res, flags) = f32_mul_add(
+            &fpu,
+            1,
+            0x7F80_0000,
+            0x7FC1_2345,
+            false,
+            false,
+        );
+        assert_eq!(res, DEFAULT_NAN_F32);
+        assert!(flags.ioc && flags.idc);
+    }
+
+    #[test]
+    fn f32_mul_add_nan_and_invalid_operation() {
+        let fpu = FpuRegisters::new();
+        let one = 0x3F80_0000;
+        let two = 0x4000_0000;
+        let (res, flags) = f32_mul_add(&fpu, one, two, 0x7FC1_2345, false, false);
+        assert_eq!(res, 0x7FC1_2345);
+        assert!(!flags.ioc);
+        let (res, flags) = f32_mul_add(&fpu, one, two, 0x7F81_2345, false, false);
+        assert_eq!(res, 0x7FC1_2345);
+        assert!(flags.ioc);
+        // 0×Inf 即使加数为安静 NaN 也属于无效运算，返回默认 NaN + IOC
+        let (res, flags) = f32_mul_add(&fpu, 0, 0x7F80_0000, 0x7FC1_2345, false, false);
+        assert_eq!(res, DEFAULT_NAN_F32);
+        assert!(flags.ioc && !flags.ixc);
+    }
+
+    #[test]
+    fn f32_fma_fz_detects_tiny_before_rounding() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 0x0380_0000;
+        let (res, flags) = f32_mul_add(
+            &fpu,
+            0x9614_0719,
+            0x0080_0000,
+            0x0080_0000,
+            false,
+            true,
+        );
+        assert_eq!(res, 0x8000_0000);
+        assert!(flags.ufc && !flags.ixc && !flags.idc);
+    }
+
+    #[test]
+    fn f32_nonfused_addend_nan_has_priority_over_signaling_product() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 3 << 22;
+        let (res, flags) = f32_mul_add_nonfused(
+            &fpu,
+            0x0080_0001,
+            0xFF86_FA74,
+            0xFFC6_FA74,
+            true,
+            false,
+        );
+        assert_eq!(res, 0xFFC6_FA74);
+        assert!(flags.ioc);
+    }
+
+    #[test]
+    fn f32_fused_signaling_product_nan_precedes_quiet_addend() {
+        let fpu = FpuRegisters::new();
+        let (res, flags) = f32_mul_add(
+            &fpu,
+            0x7F81_0004,
+            0x4000_0000,
+            0x7FC3_0003,
+            true,
+            true,
+        );
+        assert_eq!(res, 0x7FC1_0004);
+        assert!(flags.ioc);
+    }
+
+    #[test]
+    fn f32_fma_nan_preserves_flush_input_idc() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 0x0180_0000;
+        let (res, flags) = f32_mul_add(
+            &fpu,
+            0x007F_FFFF,
+            0x604A_9B8A,
+            0x7F81_2345,
+            true,
+            false,
+        );
+        assert_eq!(res, 0x7FC1_2345);
+        assert!(flags.idc && flags.ioc);
+    }
+
+    #[test]
+    fn f32_nonfused_qnan_addend_precedes_invalid_product() {
+        let fpu = FpuRegisters::new();
+        let (res, flags) = f32_mul_add_nonfused(
+            &fpu,
+            0,
+            0x7F80_0000,
+            0x7FC1_2345,
+            false,
+            false,
+        );
+        assert_eq!(res, 0x7FC1_2345);
+        assert!(flags.ioc);
+    }
+
+    #[test]
+    fn f32_nonfused_invalid_product_preserves_negation() {
+        let fpu = FpuRegisters::new();
+        let (res, flags) = f32_mul_add_nonfused(
+            &fpu,
+            0,
+            0x7F80_0000,
+            0,
+            true,
+            false,
+        );
+        assert_eq!(res, 0xFFC0_0000);
+        assert!(flags.ioc);
+    }
+
+    #[test]
+    fn f32_nonfused_nan_preserves_product_overflow() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 0x0240_0000;
+        let (res, flags) = f32_mul_add_nonfused(
+            &fpu,
+            0x3F80_0001,
+            0xFF7F_FFFF,
+            0x7FFF_FFFF,
+            false,
+            false,
+        );
+        assert_eq!(res, DEFAULT_NAN_F32);
+        assert!(flags.ofc && flags.ixc && !flags.ufc);
+    }
+
+    #[test]
+    fn f32_nonfused_nan_preserves_product_underflow() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 0x02C0_0000;
+        let (res, flags) = f32_mul_add_nonfused(
+            &fpu,
+            0x28A9_6035,
+            0x13EA_6011,
+            0xFFC0_0000,
+            true,
+            false,
+        );
+        assert_eq!(res, DEFAULT_NAN_F32);
+        assert!(flags.ufc && flags.ixc && !flags.ofc);
+    }
+
+    #[test]
+    fn f32_nonfused_negates_product_after_rounding() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 2 << 22;
+        let (res, _) = f32_mul_add_nonfused(
+            &fpu,
+            0x3F80_0001,
+            0xDDAC_1211,
+            0x8000_0001,
+            false,
+            true,
+        );
+        assert_eq!(res, 0x5DAC_1213);
+
+        fpu.fpscr = 1 << 22;
+        let (res, _) = f32_mul_add_nonfused(
+            &fpu,
+            1,
+            0x8F5B_65FD,
+            0xC000_0000,
+            true,
+            false,
+        );
+        assert_eq!(res, 0xC000_0000);
+    }
+
+    #[test]
+    fn f32_negated_fma_nan_and_zero_sign() {
+        let mut fpu = FpuRegisters::new();
+        // VNMLA 的取反同样作用于传播 NaN 的符号位
+        let (res, _) = f32_mul_add_nonfused(
+            &fpu,
+            0xFF7F_FFFF,
+            0x7FC0_0000,
+            0xFF80_0000,
+            false,
+            true,
+        );
+        assert_eq!(res, 0xFFC0_0000);
+        // 加数 NaN 优先于乘积操作数 NaN；VFNMA 不翻转第二乘数 NaN
+        let (res, _) = f32_mul_add(
+            &fpu,
+            0xFFC1_2345,
+            0x3F80_0000,
+            0x7FC0_0000,
+            false,
+            true,
+        );
+        assert_eq!(res, 0xFFC0_0000);
+        let (res, _) = f32_mul_add(
+            &fpu,
+            0x3F80_0000,
+            0x7FC1_2345,
+            0x4000_0000,
+            false,
+            true,
+        );
+        assert_eq!(res, 0x7FC1_2345);
+        // 无效运算生成默认 NaN，不随取反形式翻符号
+        let (res, flags) = f32_mul_add_nonfused(
+            &fpu,
+            0xFF80_0000,
+            0x3F80_0000,
+            0x7F80_0000,
+            false,
+            true,
+        );
+        assert_eq!(res, DEFAULT_NAN_F32);
+        assert!(flags.ioc);
+        // VFNMA：-(−2^31 + (−2^31 × −1)) 在 RP 下为 +0（QEMU golden）
+        fpu.fpscr = 1 << 22;
+        let (res, _) = f32_mul_add(
+            &fpu,
+            0xCF00_0000,
+            0xBF80_0000,
+            0xCF00_0000,
+            false,
+            true,
+        );
+        assert_eq!(res, 0);
+    }
+
+    #[test]
+    fn golden_vnmls_intermediate_underflow() {
+        let mut h = Harness::new();
+        h.cpu.fpu.fpscr = 0x0240_0010;
+        h.cpu.fpu.write_s(0, 0xE290_38A4);
+        h.cpu.fpu.write_s(1, 0x0550_D47F);
+        h.cpu.fpu.write_s(2, 0x2326_B9A0);
+        // 非融合 VNMLS 的中间乘积下溢；最终和为正规数也必须保留 UFC
+        assert_eq!(h.exec_word(0xEE10_0A81), ExecOutcome::Continue);
+        assert_eq!(h.cpu.fpu.read_s(0), 0x6290_38A5);
+        assert_ne!(h.cpu.fpu.fpscr & (1 << 3), 0);
+        assert_ne!(h.cpu.fpu.fpscr & (1 << 4), 0);
+    }
+
+    #[test]
+    fn cvt_fz_denormal_sets_idc_not_ixc() {
+        let mut fpu = FpuRegisters::new();
+        fpu.fpscr = 1 << 24;
+        let (res, flags) = cvt_f32_to_int(&fpu, 1, true, false);
+        assert_eq!(res, 0);
+        assert!(flags.idc && !flags.ixc && !flags.ioc);
+        let (res, flags) = cvt_f32_to_fixed(&fpu, 0x0040_0000, 8, true, 16);
+        assert_eq!(res, 0);
+        assert!(flags.idc && !flags.ixc && !flags.ioc);
+    }
+
+    #[test]
+    fn cvt_vcvtr_obeys_fpscr_rounding_mode() {
+        let mut fpu = FpuRegisters::new();
+        // VCVTR 使用 FPSCR.RMode；普通 VCVT 才固定朝零舍入。
+        let cases = [
+            (0, 120, -120i32 as u32),
+            (1 << 22, 120, -119i32 as u32),
+            (2 << 22, 119, -120i32 as u32),
+            (3 << 22, 119, -119i32 as u32),
+        ];
+        for (fpscr, positive, negative) in cases {
+            fpu.fpscr = fpscr;
+            let (res, flags) = cvt_f32_to_int(&fpu, 0x42EF_0000, true, true);
+            assert_eq!(res, positive, "FPSCR={fpscr:#x}");
+            assert!(flags.ixc && !flags.ioc, "FPSCR={fpscr:#x}");
+            let (res, flags) = cvt_f32_to_int(&fpu, 0xC2EF_0000, true, true);
+            assert_eq!(res, negative, "FPSCR={fpscr:#x}");
+            assert!(flags.ixc && !flags.ioc, "FPSCR={fpscr:#x}");
+        }
+    }
+
+    #[test]
+    fn cvt_float_to_fixed_always_truncates() {
+        let mut fpu = FpuRegisters::new();
+        for mode in 0..4 {
+            fpu.fpscr = mode << 22;
+            let (res, flags) = cvt_f32_to_fixed(&fpu, 0x3FF3_3333, 8, true, 16);
+            assert_eq!(res, 486, "mode={mode}");
+            assert!(flags.ixc, "mode={mode}");
+            let (res, flags) = cvt_f32_to_fixed(&fpu, 0xBFF3_3333, 8, true, 16);
+            assert_eq!(res, -486i32 as u32, "mode={mode}");
+            assert!(flags.ixc, "mode={mode}");
+            let (res, flags) = cvt_f32_to_fixed(&fpu, 1, 8, true, 16);
+            assert_eq!(res, 0, "mode={mode}");
+            assert!(flags.ixc, "mode={mode}");
+        }
+    }
+
+    #[test]
+    fn cvt_out_of_range_sets_ioc_not_qc() {
+        let fpu = FpuRegisters::new();
+        let (res, flags) = cvt_f32_to_int(&fpu, 0x7F80_0000, true, false);
+        assert_eq!(res, 0x7FFF_FFFF);
+        assert!(flags.ioc && !flags.qc);
+        let (res, flags) = cvt_f32_to_int(&fpu, 0xBF80_0000, false, false);
+        assert_eq!(res, 0);
+        assert!(flags.ioc && !flags.qc);
+        // 朝零舍入后位于范围内的负小数：IXC，而非无效运算
+        let (res, flags) = cvt_f32_to_int(&fpu, (-0.1f32).to_bits(), false, false);
+        assert_eq!(res, 0);
+        assert!(!flags.ioc && !flags.qc && flags.ixc);
+        let (res, flags) = cvt_f32_to_fixed(&fpu, 0x7F80_0000, 8, true, 16);
+        assert_eq!(res, 0x7FFF);
+        assert!(flags.ioc && !flags.qc);
     }
 
     #[test]
@@ -1556,7 +2244,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_vmla_fused() {
+    fn golden_vmla_nonfused() {
         // GIVEN: S0 = 10.0，S1 = 1.5，S2 = 2.0
         let mut h = Harness::new();
         h.cpu.fpu.write_s(0, f32(10.0));
@@ -1629,6 +2317,18 @@ mod tests {
     }
 
     #[test]
+    fn golden_vcmp_fz_denormal_input() {
+        let mut h = Harness::new();
+        h.cpu.fpu.fpscr = 1 << 24;
+        h.cpu.fpu.write_s(0, 1);
+        // FZ：S0 的次正规输入按 +0 比较，Z=C=1，且只新增 IDC
+        assert_eq!(h.exec_word(0xEEB5_0A40), ExecOutcome::Continue);
+        assert_eq!(h.cpu.fpu.fpscr & (0xF << 28), (0b0110) << 28);
+        assert_ne!(h.cpu.fpu.fpscr & (1 << 7), 0);
+        assert_eq!(h.cpu.fpu.fpscr & 0xF, 0);
+    }
+
+    #[test]
     fn golden_vcmpe_nan_sets_ioc() {
         // GIVEN: S0 = NaN，S1 = 1.0
         let mut h = Harness::new();
@@ -1658,6 +2358,12 @@ mod tests {
         h.cpu.fpu.write_s(1, 5);
         assert_eq!(h.exec_word(0xEEB8_0AE0), ExecOutcome::Continue);
         assert_eq!(h.cpu.fpu.read_s(0), f32(5.0));
+        // INT32_MAX 不能精确表示为 f32：结果 2^31，且必须置 IXC
+        h.cpu.fpu.fpscr = 0;
+        h.cpu.fpu.write_s(1, 0x7FFF_FFFF);
+        assert_eq!(h.exec_word(0xEEB8_0AE0), ExecOutcome::Continue);
+        assert_eq!(h.cpu.fpu.read_s(0), 0x4F00_0000);
+        assert_ne!(h.cpu.fpu.fpscr & (1 << 4), 0);
     }
 
     #[test]
@@ -1667,9 +2373,10 @@ mod tests {
         h.cpu.fpu.write_s(1, f32(-1.0));
         // WHEN: VCVT.U32.F32 S0, S1（0xEEBC 0AE0）
         assert_eq!(h.exec_word(0xEEBC_0AE0), ExecOutcome::Continue);
-        // THEN: S0 = 0，QC（bit27）置位
+        // THEN: S0 = 0，IOC 置位且 QC 保持清零
         assert_eq!(h.cpu.fpu.read_s(0), 0);
-        assert!(h.cpu.fpu.qc());
+        assert_ne!(h.cpu.fpu.fpscr & 1, 0);
+        assert!(!h.cpu.fpu.qc());
         // 大正数 → 饱和 0xFFFF_FFFF
         h.cpu.fpu.write_s(1, f32(5e9));
         assert_eq!(h.exec_word(0xEEBC_0AE0), ExecOutcome::Continue);
@@ -1715,55 +2422,45 @@ mod tests {
     }
 
     #[test]
-    fn golden_vcvt_f32_f64() {
+    fn golden_f64_conversion_faults() {
         let mut h = Harness::new();
-        // GIVEN: D1 = 1.5
-        h.cpu.fpu.write_d(1, 1.5f64.to_bits());
-        // WHEN: VCVT.F32.F64 S0, D1（0xEEB7 0BC1）
-        assert_eq!(h.exec_word(0xEEB7_0BC1), ExecOutcome::Continue);
-        // THEN: S0 = 1.5
-        assert_eq!(h.cpu.fpu.read_s(0), f32(1.5));
-        // WHEN: VCVT.F64.F32 D2, S3（0xEEB7 2AE1）
-        h.cpu.fpu.write_s(3, f32(2.25));
-        assert_eq!(h.exec_word(0xEEB7_2AE1), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(2), 2.25f64.to_bits());
+        // M4F 无 F64 转换：VCVT.F32.F64 与 VCVT.F64.F32 均为未定义指令
+        for word in [0xEEB7_0BC1, 0xEEB7_2AE1] {
+            assert_eq!(
+                h.exec_word(word),
+                ExecOutcome::Fault {
+                    reason: crate::engine::FaultReason::UnimplementedInstr,
+                }
+            );
+        }
     }
 
     #[test]
-    fn golden_f64_arith() {
+    fn golden_f64_arith_faults() {
         let mut h = Harness::new();
-        // GIVEN: D1 = 1.5，D2 = 2.0
-        h.cpu.fpu.write_d(1, 1.5f64.to_bits());
-        h.cpu.fpu.write_d(2, 2.0f64.to_bits());
-        // WHEN: VADD.F64 D0, D1, D2（0xEE31 0B02）→ 3.5
-        assert_eq!(h.exec_word(0xEE31_0B02), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(0), 3.5f64.to_bits());
-        // WHEN: VMUL.F64 D0, D1, D2（0xEE21 0B02）→ 3.0
-        assert_eq!(h.exec_word(0xEE21_0B02), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(0), 3.0f64.to_bits());
-        // WHEN: VSUB.F64 D0, D1, D2（0xEE31 0B42）→ −0.5
-        assert_eq!(h.exec_word(0xEE31_0B42), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(0), (-0.5f64).to_bits());
-        // WHEN: VDIV.F64 D0, D1, D2（0xEE81 0B02）→ 0.75
-        assert_eq!(h.exec_word(0xEE81_0B02), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(0), 0.75f64.to_bits());
+        // VADD/VMUL/VSUB/VDIV.F64 在 FPv4-SP 上均为未定义指令
+        for word in [0xEE31_0B02, 0xEE21_0B02, 0xEE31_0B42, 0xEE81_0B02] {
+            assert_eq!(
+                h.exec_word(word),
+                ExecOutcome::Fault {
+                    reason: crate::engine::FaultReason::UnimplementedInstr,
+                }
+            );
+        }
     }
 
     #[test]
-    fn golden_f64_mla_vmov_cmp() {
+    fn golden_f64_mla_vmov_cmp_faults() {
         let mut h = Harness::new();
-        h.cpu.fpu.write_d(0, 10.0f64.to_bits());
-        h.cpu.fpu.write_d(1, 1.5f64.to_bits());
-        h.cpu.fpu.write_d(2, 2.0f64.to_bits());
-        // WHEN: VMLA.F64 D0, D1, D2（0xEE01 0B02）→ 10 + 3 = 13
-        assert_eq!(h.exec_word(0xEE01_0B02), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(0), 13.0f64.to_bits());
-        // WHEN: VMOV.F64 D3, D0（0xEEB0 3B40）
-        assert_eq!(h.exec_word(0xEEB0_3B40), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_d(3), 13.0f64.to_bits());
-        // WHEN: VCMP.F64 D0, D2（0xEEB4 0B41）→ 13 > 2 → C=1
-        assert_eq!(h.exec_word(0xEEB4_0B41), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.fpscr & (0xF << 28), (0b0010) << 28);
+        // F64 乘加、寄存器移动和比较均不属于 M4F 的 FPv4-SP 指令集
+        for word in [0xEE01_0B02, 0xEEB0_3B40, 0xEEB4_0B41] {
+            assert_eq!(
+                h.exec_word(word),
+                ExecOutcome::Fault {
+                    reason: crate::engine::FaultReason::UnimplementedInstr,
+                }
+            );
+        }
     }
 
     #[test]
@@ -1926,7 +2623,7 @@ mod tests {
         assert_eq!(h.cpu.regs[1], 0x2000_0010);
     }
 
-    /// VCVT.S16.F32：定点换算 + 饱和 → QC
+    /// VCVT.S16.F32：定点换算 + 饱和 → IOC
     #[test]
     fn golden_vcvt_s16_f32_fixed() {
         let mut h = Harness::new();
@@ -1937,11 +2634,12 @@ mod tests {
         // THEN: S0 = 384（位模式），QC 不置位
         assert_eq!(h.cpu.fpu.read_s(0), 384);
         assert!(!h.cpu.fpu.qc());
-        // 饱和：S0 = 1000.0 → 1000×256 = 256000 > 32767 → 饱和 32767 + QC
+        // 饱和：S0 = 1000.0 → 1000×256 = 256000 > 32767 → 饱和 32767 + IOC
         h.cpu.fpu.write_s(0, f32(1000.0));
         assert_eq!(h.exec_word(0xEEBE_0A44), ExecOutcome::Continue);
         assert_eq!(h.cpu.fpu.read_s(0) as i32, 32767);
-        assert!(h.cpu.fpu.qc());
+        assert_ne!(h.cpu.fpu.fpscr & 1, 0);
+        assert!(!h.cpu.fpu.qc());
     }
 
     /// VCVT.F32.S16：定点 → 浮点
@@ -1972,16 +2670,18 @@ mod tests {
         // WHEN: VCVT.F32.S32 S0, S0, #16（0xEEBA 0AC8）→ 98304 / 65536 = 1.5
         assert_eq!(h.exec_word(0xEEBA_0AC8), ExecOutcome::Continue);
         assert_eq!(h.cpu.fpu.read_s(0), f32(1.5));
-        // 饱和：S0 = 1e10 → 超 2^31 → 饱和 0x7FFF_FFFF + QC
+        // 饱和：S0 = 1e10 → 超 2^31 → 饱和 0x7FFF_FFFF + IOC
         h.cpu.fpu.write_s(0, f32(1e10));
         assert_eq!(h.exec_word(0xEEBE_0AC8), ExecOutcome::Continue);
         assert_eq!(h.cpu.fpu.read_s(0), 0x7FFF_FFFF);
-        assert!(h.cpu.fpu.qc());
-        // U32：负值 → 饱和 0 + QC
+        assert_ne!(h.cpu.fpu.fpscr & 1, 0);
+        assert!(!h.cpu.fpu.qc());
+        // U32：负值 → 饱和 0 + IOC
         h.cpu.fpu.write_s(0, f32(-1.0));
         assert_eq!(h.exec_word(0xEEBF_0AC8), ExecOutcome::Continue);
         assert_eq!(h.cpu.fpu.read_s(0), 0);
-        assert!(h.cpu.fpu.qc());
+        assert_ne!(h.cpu.fpu.fpscr & 1, 0);
+        assert!(!h.cpu.fpu.qc());
     }
 
     /// VCVT 定点 NaN → IOC；舍入 → IXC
@@ -1993,10 +2693,10 @@ mod tests {
         assert_eq!(h.exec_word(0xEEBE_0A44), ExecOutcome::Continue);
         assert_eq!(h.cpu.fpu.read_s(0), 0);
         assert_ne!(h.cpu.fpu.fpscr & 1, 0);
-        // 0.1 × 256 = 25.6 → 舍入 26，IXC 置位
+        // 0.1 × 256 = 25.6 → 固定朝零舍入为 25，IXC 置位
         h.cpu.fpu.write_s(0, f32(0.1));
         assert_eq!(h.exec_word(0xEEBE_0A44), ExecOutcome::Continue);
-        assert_eq!(h.cpu.fpu.read_s(0), 26);
+        assert_eq!(h.cpu.fpu.read_s(0), 25);
         assert_ne!(h.cpu.fpu.fpscr & (1 << 4), 0);
     }
 }
